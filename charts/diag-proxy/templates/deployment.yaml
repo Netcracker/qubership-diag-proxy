@@ -71,12 +71,10 @@ spec:
       {{- end }}
       containers:
       - name: {{ .Values.SERVICE_NAME }}
-        {{- if $inputs.otec }}
         image: {{ $inputs.image | quote }}
+        {{- if $inputs.otec }}
         args:
         - --config=/conf/otel.yaml
-        {{- else }}
-        image: {{ template "diag-proxy.image" . }}
         {{- end }}
         ports:
         {{- if or (not $inputs.otec) $inputs.tcp }}

@@ -1,17 +1,3 @@
-{{/*
-Find a diag-proxy image in various places.
-Image can be found from:
-* specified by user from .Values.IMAGE_REPOSITORY and .Values.TAG
-* default value
-*/}}
-{{- define "diag-proxy.image" -}}
-  {{- if and (not (empty .Values.IMAGE_REPOSITORY)) (not (empty .Values.TAG)) -}}
-    {{- printf "%s:%s" .Values.IMAGE_REPOSITORY .Values.TAG -}}
-  {{- else -}}
-    {{- printf "ghcr.io/netcracker/diag-proxy:main" -}}
-  {{- end -}}
-{{- end -}}
-
 {{/* Old releases upgraded with --reuse-values may have no gateway settings. */}}
 {{- define "diag-proxy.settings" -}}
 {{- $v := .Values -}}
@@ -22,8 +8,14 @@ Image can be found from:
 {{- $tcp := ($g.tcp | default dict).mode | default "passthrough" -}}
 {{- $dumps := ($g.dumps | default dict).mode | default "passthrough" -}}
 {{- $traces := merge (dict) ($g.traces | default dict) (dict "otlp" "passthrough" "jaeger" "passthrough" "zipkin" "passthrough") -}}
-{{- $legacyImage := and $v.IMAGE_REPOSITORY $v.TAG (not $g.image) -}}
-{{- $legacy := or $legacyImage ($v.tlsConfig | default dict).enabled $v.ZIPKIN_COLLECTOR_HOST $v.ZIPKIN_COLLECTOR_PORT
+{{/* Helm parses unquoted values such as 0 and false as non-string scalars. */}}
+{{- $repository := ternary (toString $v.IMAGE_REPOSITORY) "" (ne $v.IMAGE_REPOSITORY nil) -}}
+{{- $tag := ternary (toString $v.TAG) "" (ne $v.TAG nil) -}}
+{{- $nginxImage := "" -}}
+{{- if and $repository $tag -}}
+{{- $nginxImage = printf "%s:%s" $repository $tag -}}
+{{- end -}}
+{{- $legacy := or (and $nginxImage (not $g.image)) ($v.tlsConfig | default dict).enabled $v.ZIPKIN_COLLECTOR_HOST $v.ZIPKIN_COLLECTOR_PORT
     $v.JAEGER_AGENT_PORT $v.JAEGER_GRPC_PORT $v.JAEGER_THRIFT_PORT -}}
 {{- $modes := list $tcp $dumps $traces.otlp $traces.jaeger $traces.zipkin -}}
 {{- range $mode := $modes -}}
@@ -45,7 +37,11 @@ Image can be found from:
 {{- $jaeger = default (printf "jaeger-collector.%s.svc" $v.JAEGER_NS) $jaeger -}}
 {{- end -}}
 otec: {{ not $legacy }}
+{{- if $legacy }}
+image: {{ default "ghcr.io/netcracker/diag-proxy:main" $nginxImage | quote }}
+{{- else }}
 image: {{ default "ghcr.io/netcracker/qubership-open-telemetry-collector@sha256:9d118e6d3c30870f00403dc02054a68739d74bdaa1f8f288c264791aaad86866" $g.image | quote }}
+{{- end }}
 tcpHost: {{ $tcpHost | default "" | quote }}
 dumpsHost: {{ $dumpsHost | default "" | quote }}
 jaeger: {{ $jaeger | default "" | quote }}

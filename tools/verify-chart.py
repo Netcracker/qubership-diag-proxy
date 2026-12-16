@@ -61,6 +61,19 @@ class ChartTest(unittest.TestCase):
                 self.assertEqual(health.get("path"), probe["path"], name)
             for name, port in (("profiler_tcp", 1715), ("profiler_dumps", 8080)):
                 self.assertEqual(name in active, port in profiler_ports, name)
+                if name in active:
+                    self.assertEqual(config["extensions"][name]["endpoint"], f"0.0.0.0:{ports[port]}", name)
+            if tracing:
+                receivers = config["receivers"]
+                listeners = {
+                    4317: receivers["otlp/grpc"]["protocols"]["grpc"],
+                    4318: receivers["otlp/http"]["protocols"]["http"],
+                    14250: receivers["jaeger"]["protocols"]["grpc"],
+                    14268: receivers["jaeger"]["protocols"]["thrift_http"],
+                    9411: receivers["zipkin"],
+                }
+                for port, listener in listeners.items():
+                    self.assertEqual(listener["endpoint"], f"0.0.0.0:{ports[port]}", port)
         else:
             self.assertIn("/etc/nginx/conf.d", mounts)
             self.assertIn("/tmp", mounts)
@@ -128,6 +141,9 @@ class ChartTest(unittest.TestCase):
             pod = next(doc["spec"]["template"] for doc in documents if doc["kind"] == "Deployment")
             templates.append(pod)
             mount = next(m for m in container["volumeMounts"] if m["mountPath"] == "/etc/gateway/rules")
+            extensions = collector_config(documents)["extensions"]
+            for name in ("profiler_tcp", "profiler_dumps"):
+                self.assertEqual(extensions[name].get("rules_file"), f"{mount['mountPath']}/rules.yaml", name)
             volume = next(v for v in pod["spec"]["volumes"] if v["name"] == mount["name"])
             config_maps = {d["metadata"]["name"]: d["data"] for d in documents if d["kind"] == "ConfigMap"}
             data = config_maps[volume["configMap"]["name"]]
@@ -207,7 +223,9 @@ class ChartTest(unittest.TestCase):
 
     def test_image_selection_without_tls(self):
         legacy = {"IMAGE_REPOSITORY": "stand/diag-proxy", "TAG": "main"}
-        self.render(legacy, otec=False, expected_image="stand/diag-proxy:main")
+        for tag in ("main", "0", "false", "1"):
+            with self.subTest(tag=tag):
+                self.render({**legacy, "TAG": tag}, otec=False, expected_image=f"stand/diag-proxy:{tag}")
 
         image = "stand/qubership-otec:gateway"
         self.render({**legacy, "gateway.image": image}, otec=True, expected_image=image)
