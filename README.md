@@ -21,17 +21,20 @@ the Qubership OpenTelemetry Collector (OTEC) by default. It keeps nginx for conf
 Keep the existing release name, namespace, and `SERVICE_NAME` when you upgrade. The chart preserves the Service
 and uses the existing ESC and Jaeger hosts, namespaces, and ports to configure the Collector.
 
-- An explicit host takes precedence over the namespace. Clear both to disable an input with no destination.
-  The TCP and dump inputs can run independently. Clear `JAEGER_NS` and `JAEGER_COLLECTOR_HOST` for profiler only.
-- OTLP gRPC and HTTP use `JAEGER_OTEL_GRPC_PORT` and `JAEGER_OTEL_HTTP_PORT`, respectively. The destination must
+* An explicit host takes precedence over the namespace. To disable an input, clear both its host and namespace
+  and set its mode to `passthrough`. In `discard` mode, the input still accepts traffic without a destination.
+  The TCP and dump inputs can run independently. For a profiler-only deployment, clear `JAEGER_NS` and
+  `JAEGER_COLLECTOR_HOST` and set `gateway.traces.otlp`, `gateway.traces.jaeger`, and `gateway.traces.zipkin`
+  to `passthrough`.
+* OTLP gRPC and HTTP use `JAEGER_OTEL_GRPC_PORT` and `JAEGER_OTEL_HTTP_PORT`, respectively. The destination must
   accept OTLP. Jaeger gRPC, Jaeger Thrift HTTP, and Zipkin input all use the OTLP gRPC destination.
-- The Collector accepts plaintext connections. It processes OTLP traces, metrics, and logs. It has no TChannel
+* The Collector accepts plaintext connections. It processes OTLP traces, metrics, and logs. It has no TChannel
   listener on port 14267. For dumps, it accepts uploads under `/diagnostic` and forwards GET and HEAD requests
   under `/api/v1/`, `/cdt/v2/`, and `/esc/`. The readiness endpoint is `/probes/ready` on port 8888.
-- Set `gateway.tcp.mode`, `gateway.dumps.mode`, `gateway.traces.otlp`, `gateway.traces.jaeger`, or
+* Set `gateway.tcp.mode`, `gateway.dumps.mode`, `gateway.traces.otlp`, `gateway.traces.jaeger`, or
   `gateway.traces.zipkin` to `discard` to accept and drop that traffic. Each defaults to `passthrough`.
   Discarding OTLP traces leaves metrics and logs enabled when a destination exists.
-- Set `gateway.rules` to a list of
+* Set `gateway.rules` to a list of
   [routing rules](https://github.com/Netcracker/qubership-profiler-agent/blob/a6f1be92a4c0/apps/gateway/README.md).
   The extensions reload the mounted rules file without a pod restart.
 

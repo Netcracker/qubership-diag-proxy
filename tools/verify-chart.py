@@ -11,9 +11,19 @@ def helm_template(values):
     return command
 
 
+def mounted_yaml(documents, pod, container, path):
+    directory, filename = path.rsplit("/", 1)
+    mount = next(m for m in container["volumeMounts"] if m["mountPath"] == directory)
+    volume = next(v for v in pod["volumes"] if v["name"] == mount["name"])
+    config_maps = {d["metadata"]["name"]: d["data"] for d in documents if d["kind"] == "ConfigMap"}
+    return yaml.safe_load(config_maps[volume["configMap"]["name"]][filename])
+
+
 def collector_config(documents):
-    data = next(doc["data"] for doc in documents if "otel.yaml" in doc.get("data", {}))
-    return yaml.safe_load(data["otel.yaml"])
+    pod = next(doc["spec"]["template"]["spec"] for doc in documents if doc["kind"] == "Deployment")
+    (container,) = pod["containers"]
+    path = next(arg.split("=", 1)[1] for arg in container["args"] if arg.startswith("--config="))
+    return mounted_yaml(documents, pod, container, path)
 
 
 class ChartTest(unittest.TestCase):
@@ -140,32 +150,29 @@ class ChartTest(unittest.TestCase):
             documents, container = self.render(values, otec=True)
             pod = next(doc["spec"]["template"] for doc in documents if doc["kind"] == "Deployment")
             templates.append(pod)
-            mount = next(m for m in container["volumeMounts"] if m["mountPath"] == "/etc/gateway/rules")
+            path = "/etc/gateway/rules/rules.yaml"
             extensions = collector_config(documents)["extensions"]
             for name in ("profiler_tcp", "profiler_dumps"):
-                self.assertEqual(extensions[name].get("rules_file"), f"{mount['mountPath']}/rules.yaml", name)
-            volume = next(v for v in pod["spec"]["volumes"] if v["name"] == mount["name"])
-            config_maps = {d["metadata"]["name"]: d["data"] for d in documents if d["kind"] == "ConfigMap"}
-            data = config_maps[volume["configMap"]["name"]]
-            rules = yaml.safe_load(data["rules.yaml"])["rules"]
+                self.assertEqual(extensions[name].get("rules_file"), path, name)
+            rules = mounted_yaml(documents, pod["spec"], container, path)["rules"]
             self.assertEqual(rules, [{"match": {"namespace": "app-pr"}, "mode": mode}])
         self.assertEqual(templates[0], templates[1])
 
     def test_otlp_routing(self):
-        for mode in ("passthrough", "discard"):
-            with self.subTest(mode=mode):
-                values = {} if mode == "passthrough" else {"gateway.traces.otlp": mode}
+        for values in ({}, {"gateway.traces.otlp": "discard"}, {"JAEGER_NS": "123", "ESC_COLLECTOR_NS": "456"}):
+            with self.subTest(values=values):
+                mode = values.get("gateway.traces.otlp", "passthrough")
+                esc = values.get("ESC_COLLECTOR_NS", "profiler")
+                jaeger = values.get("JAEGER_NS", "jaeger")
                 documents, container = self.render(values, otec=True)
                 self.assertIn("qubership-open-telemetry-collector@sha256:", container["image"])
                 config = collector_config(documents)
                 extensions = config["extensions"]
-                self.assertEqual(extensions["profiler_tcp"]["upstream"], "esc-collector-service.profiler.svc:1715")
-                self.assertEqual(
-                    extensions["profiler_dumps"]["upstream"], "http://esc-static-service.profiler.svc:8080"
-                )
+                self.assertEqual(extensions["profiler_tcp"]["upstream"], f"esc-collector-service.{esc}.svc:1715")
+                self.assertEqual(extensions["profiler_dumps"]["upstream"], f"http://esc-static-service.{esc}.svc:8080")
                 exporters = config["exporters"]
-                self.assertEqual(exporters["otlp_grpc"]["endpoint"], "jaeger-collector.jaeger.svc:4317")
-                self.assertEqual(exporters["otlp_http"]["endpoint"], "http://jaeger-collector.jaeger.svc:4318")
+                self.assertEqual(exporters["otlp_grpc"]["endpoint"], f"jaeger-collector.{jaeger}.svc:4317")
+                self.assertEqual(exporters["otlp_http"]["endpoint"], f"http://jaeger-collector.{jaeger}.svc:4318")
                 self.check_pipelines(config["service"]["pipelines"], mode)
 
     def check_pipelines(self, pipelines, mode):
@@ -216,10 +223,15 @@ class ChartTest(unittest.TestCase):
             "tlsConfig.tlsCert": "ci-cert",
             "tlsConfig.tlsKey": "ci-key",
         }
-        documents, container = self.render(values, otec=False)
-        self.assertIn("/etc/nginx/certs", [m["mountPath"] for m in container["volumeMounts"]])
-        self.assertIn({"name": "ESC_SSL_ENABLED", "value": "true"}, container["env"])
-        self.assertIn("tls-assets-nc-diag-agent", [d["metadata"]["name"] for d in documents if d["kind"] == "Secret"])
+        for override in ({}, {"gateway.image": "stand/qubership-otec:gateway"}):
+            with self.subTest(override=override):
+                documents, container = self.render(
+                    {**values, **override}, otec=False, expected_image="ghcr.io/netcracker/diag-proxy:main"
+                )
+                self.assertIn("/etc/nginx/certs", [m["mountPath"] for m in container["volumeMounts"]])
+                self.assertIn({"name": "ESC_SSL_ENABLED", "value": "true"}, container["env"])
+                secrets = [d["metadata"]["name"] for d in documents if d["kind"] == "Secret"]
+                self.assertIn("tls-assets-nc-diag-agent", secrets)
 
     def test_image_selection_without_tls(self):
         legacy = {"IMAGE_REPOSITORY": "stand/diag-proxy", "TAG": "main"}

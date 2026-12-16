@@ -29,12 +29,14 @@
 {{- $tcpHost := $v.ESC_COLLECTOR_HOST -}}
 {{- $dumpsHost := $v.ESC_STATIC_HOST -}}
 {{- $jaeger := $v.JAEGER_COLLECTOR_HOST -}}
-{{- if $v.ESC_COLLECTOR_NS -}}
-{{- $tcpHost = default (printf "esc-collector-service.%s.svc" $v.ESC_COLLECTOR_NS) $tcpHost -}}
-{{- $dumpsHost = default (printf "esc-static-service.%s.svc" $v.ESC_COLLECTOR_NS) $dumpsHost -}}
+{{- $escNamespace := ternary (toString $v.ESC_COLLECTOR_NS) "" (ne $v.ESC_COLLECTOR_NS nil) -}}
+{{- if $escNamespace -}}
+{{- $tcpHost = default (printf "esc-collector-service.%s.svc" $escNamespace) $tcpHost -}}
+{{- $dumpsHost = default (printf "esc-static-service.%s.svc" $escNamespace) $dumpsHost -}}
 {{- end -}}
-{{- if $v.JAEGER_NS -}}
-{{- $jaeger = default (printf "jaeger-collector.%s.svc" $v.JAEGER_NS) $jaeger -}}
+{{- $jaegerNamespace := ternary (toString $v.JAEGER_NS) "" (ne $v.JAEGER_NS nil) -}}
+{{- if $jaegerNamespace -}}
+{{- $jaeger = default (printf "jaeger-collector.%s.svc" $jaegerNamespace) $jaeger -}}
 {{- end -}}
 otec: {{ not $legacy }}
 {{- if $legacy }}
