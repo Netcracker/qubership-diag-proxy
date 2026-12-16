@@ -4,12 +4,21 @@ import unittest
 import yaml
 
 
+def helm_template(values):
+    command = ["helm", "template", "diag-proxy", "charts/diag-proxy", "--namespace", "diag-proxy"]
+    for key, value in values.items():
+        command.extend(["--set", f"{key}={value}"])
+    return command
+
+
+def collector_config(documents):
+    data = next(doc["data"] for doc in documents if "otel.yaml" in doc.get("data", {}))
+    return yaml.safe_load(data["otel.yaml"])
+
+
 class ChartTest(unittest.TestCase):
-    def render(self, values, *, otec, expected_image=None):
-        command = ["helm", "template", "diag-proxy", "charts/diag-proxy", "--namespace", "diag-proxy"]
-        for key, value in values.items():
-            command.extend(["--set", f"{key}={value}"])
-        documents = list(yaml.safe_load_all(subprocess.check_output(command, text=True)))
+    def render(self, values, *, otec, expected_image=None, profiler_ports=(1715, 8080)):
+        documents = list(yaml.safe_load_all(subprocess.check_output(helm_template(values), text=True)))
         service = next(doc["spec"] for doc in documents if doc["kind"] == "Service")
         pod = next(doc["spec"]["template"] for doc in documents if doc["kind"] == "Deployment")
         selector = service["selector"]
@@ -22,7 +31,10 @@ class ChartTest(unittest.TestCase):
             self.assertEqual(container["image"], expected_image)
         ports = {port["port"]: port["targetPort"] for port in service["ports"]}
         container_ports = {port["containerPort"] for port in container["ports"]}
-        required = {1715, 8080, 9411, 4317, 4318, 14250, 14268, 8888}
+        required = {*profiler_ports, 9411, 4317, 4318, 14250, 14268, 8888}
+        for port in {1715, 8080}.difference(profiler_ports):
+            self.assertNotIn(port, ports)
+            self.assertNotIn(port, container_ports)
         if otec:
             self.assertNotIn(14267, ports)
             self.assertNotIn(14267, container_ports)
@@ -38,10 +50,21 @@ class ChartTest(unittest.TestCase):
             self.assertNotIn("Secret", [doc["kind"] for doc in documents])
             self.assertIn("/conf", mounts)
             self.assertIn("/etc/gateway/rules", mounts)
+            active = collector_config(documents)["service"]["extensions"]
+            for name, port in (("profiler_tcp", 1715), ("profiler_dumps", 8080)):
+                self.assertEqual(name in active, port in profiler_ports, name)
         else:
             self.assertIn("/etc/nginx/conf.d", mounts)
             self.assertIn("/tmp", mounts)
         return documents, container
+
+    def test_independent_profiler_inputs(self):
+        for key, host, port in (
+            ("ESC_COLLECTOR_HOST", "profiler-collector-agent.profiler.svc", 1715),
+            ("ESC_STATIC_HOST", "cloud-profiler-dumps-collector.profiler.svc", 8080),
+        ):
+            with self.subTest(key=key):
+                self.render({"ESC_COLLECTOR_NS": "", key: host}, otec=True, profiler_ports=(port,))
 
     def test_otlp_routing(self):
         for mode in ("passthrough", "discard"):
@@ -49,8 +72,7 @@ class ChartTest(unittest.TestCase):
                 values = {} if mode == "passthrough" else {"gateway.traces.otlp": mode}
                 documents, container = self.render(values, otec=True)
                 self.assertIn("qubership-open-telemetry-collector@sha256:", container["image"])
-                data = next(doc["data"] for doc in documents if "otel.yaml" in doc.get("data", {}))
-                config = yaml.safe_load(data["otel.yaml"])
+                config = collector_config(documents)
                 extensions = config["extensions"]
                 self.assertEqual(extensions["profiler_tcp"]["upstream"], "esc-collector-service.profiler.svc:1715")
                 self.assertEqual(
@@ -69,6 +91,36 @@ class ChartTest(unittest.TestCase):
                 exporter = "nop" if discard else f"otlp_{transport}"
                 self.assertEqual(pipelines[name]["receivers"], [f"otlp/{transport}"], name)
                 self.assertEqual(pipelines[name]["exporters"], [exporter], name)
+
+    def test_independent_trace_discard(self):
+        for discarded, forwarded in (("jaeger", "zipkin"), ("zipkin", "jaeger")):
+            with self.subTest(discarded=discarded):
+                documents, _ = self.render({f"gateway.traces.{discarded}": "discard"}, otec=True)
+                pipelines = collector_config(documents)["service"]["pipelines"]
+                self.assertEqual(pipelines[f"traces/{discarded}"]["exporters"], ["nop"])
+                self.assertEqual(pipelines[f"traces/{forwarded}"]["exporters"], ["otlp_grpc"])
+
+    def test_legacy_destinations(self):
+        for key, value in (
+            ("ZIPKIN_COLLECTOR_HOST", "jaeger-collector.tracing.svc"),
+            ("ZIPKIN_COLLECTOR_PORT", "9999"),
+            ("JAEGER_GRPC_PORT", "9999"),
+            ("JAEGER_AGENT_PORT", "9999"),
+            ("JAEGER_THRIFT_PORT", "9999"),
+        ):
+            with self.subTest(key=key):
+                values = {key: value, "gateway.image": "stand/qubership-otec:gateway"}
+                _, container = self.render(values, otec=False, expected_image="ghcr.io/netcracker/diag-proxy:main")
+                self.assertIn({"name": key, "value": value}, container["env"])
+
+    def test_nginx_rejects_gateway_options(self):
+        rules = {"gateway.rules[0].match.namespace": "app-pr", "gateway.rules[0].mode": "discard"}
+        for option in ({"gateway.tcp.mode": "discard"}, rules):
+            with self.subTest(option=option):
+                command = helm_template({"JAEGER_GRPC_PORT": "9999", **option})
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Gateway rules and discard require OTEC", result.stderr)
 
     def test_nginx_tls(self):
         values = {
