@@ -66,6 +66,52 @@ class ChartTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.render({"ESC_COLLECTOR_NS": "", key: host}, otec=True, profiler_ports=(port,))
 
+    def test_independent_profiler_discard(self):
+        for discarded, forwarded in (("tcp", "dumps"), ("dumps", "tcp")):
+            with self.subTest(discarded=discarded):
+                documents, _ = self.render({f"gateway.{discarded}.mode": "discard"}, otec=True)
+                extensions = collector_config(documents)["extensions"]
+                self.assertEqual(extensions[f"profiler_{discarded}"]["mode"], "discard")
+                self.assertEqual(extensions[f"profiler_{forwarded}"]["mode"], "passthrough")
+
+    def test_explicit_destinations(self):
+        values = {
+            "ESC_COLLECTOR_NS": "profiler",
+            "ESC_COLLECTOR_HOST": "profiler-collector-agent.profiler.svc",
+            "ESC_COLLECTOR_PORT": "1717",
+            "ESC_STATIC_HOST": "cloud-profiler-dumps-collector.profiler.svc",
+            "ESC_STATIC_PORT": "8000",
+            "JAEGER_NS": "jaeger",
+            "JAEGER_COLLECTOR_HOST": "jaeger-collector.tracing.svc",
+            "JAEGER_OTEL_GRPC_PORT": "14317",
+            "JAEGER_OTEL_HTTP_PORT": "14318",
+        }
+        documents, _ = self.render(values, otec=True)
+        config = collector_config(documents)
+        extensions = config["extensions"]
+        self.assertEqual(extensions["profiler_tcp"]["upstream"], "profiler-collector-agent.profiler.svc:1717")
+        self.assertEqual(
+            extensions["profiler_dumps"]["upstream"], "http://cloud-profiler-dumps-collector.profiler.svc:8000"
+        )
+        exporters = config["exporters"]
+        self.assertEqual(exporters["otlp_grpc"]["endpoint"], "jaeger-collector.tracing.svc:14317")
+        self.assertEqual(exporters["otlp_http"]["endpoint"], "http://jaeger-collector.tracing.svc:14318")
+
+    def test_rule_updates(self):
+        templates = []
+        for mode in ("discard", "passthrough"):
+            values = {"gateway.rules[0].match.namespace": "app-pr", "gateway.rules[0].mode": mode}
+            documents, container = self.render(values, otec=True)
+            pod = next(doc["spec"]["template"] for doc in documents if doc["kind"] == "Deployment")
+            templates.append(pod)
+            mount = next(m for m in container["volumeMounts"] if m["mountPath"] == "/etc/gateway/rules")
+            volume = next(v for v in pod["spec"]["volumes"] if v["name"] == mount["name"])
+            config_maps = {d["metadata"]["name"]: d["data"] for d in documents if d["kind"] == "ConfigMap"}
+            data = config_maps[volume["configMap"]["name"]]
+            rules = yaml.safe_load(data["rules.yaml"])["rules"]
+            self.assertEqual(rules, [{"match": {"namespace": "app-pr"}, "mode": mode}])
+        self.assertEqual(templates[0], templates[1])
+
     def test_otlp_routing(self):
         for mode in ("passthrough", "discard"):
             with self.subTest(mode=mode):
@@ -97,6 +143,8 @@ class ChartTest(unittest.TestCase):
             with self.subTest(discarded=discarded):
                 documents, _ = self.render({f"gateway.traces.{discarded}": "discard"}, otec=True)
                 pipelines = collector_config(documents)["service"]["pipelines"]
+                self.assertEqual(pipelines["traces/jaeger"]["receivers"], ["jaeger"])
+                self.assertEqual(pipelines["traces/zipkin"]["receivers"], ["zipkin"])
                 self.assertEqual(pipelines[f"traces/{discarded}"]["exporters"], ["nop"])
                 self.assertEqual(pipelines[f"traces/{forwarded}"]["exporters"], ["otlp_grpc"])
 
