@@ -17,7 +17,7 @@ def collector_config(documents):
 
 
 class ChartTest(unittest.TestCase):
-    def render(self, values, *, otec, expected_image=None, profiler_ports=(1715, 8080)):
+    def render(self, values, *, otec, expected_image=None, profiler_ports=(1715, 8080), tracing=True):
         documents = list(yaml.safe_load_all(subprocess.check_output(helm_template(values), text=True)))
         service = next(doc["spec"] for doc in documents if doc["kind"] == "Service")
         pod = next(doc["spec"]["template"] for doc in documents if doc["kind"] == "Deployment")
@@ -30,19 +30,19 @@ class ChartTest(unittest.TestCase):
         if expected_image:
             self.assertEqual(container["image"], expected_image)
         ports = {port["port"]: port["targetPort"] for port in service["ports"]}
-        container_ports = {port["containerPort"] for port in container["ports"]}
-        required = {*profiler_ports, 9411, 4317, 4318, 14250, 14268, 8888}
-        for port in {1715, 8080}.difference(profiler_ports):
-            self.assertNotIn(port, ports)
-            self.assertNotIn(port, container_ports)
-        if otec:
-            self.assertNotIn(14267, ports)
-            self.assertNotIn(14267, container_ports)
-        else:
+        container_ports = {port["name"]: port["containerPort"] for port in container["ports"]}
+        tracing_ports = {9411, 4317, 4318, 14250, 14268}
+        required = {*profiler_ports, 8888}
+        if tracing:
+            required.update(tracing_ports)
+        if not otec:
             required.add(14267)
         for port in required:
             self.assertEqual(ports.get(port), port, f"Service port {port}")
-            self.assertIn(port, container_ports)
+            self.assertIn(port, container_ports.values())
+        for port in {1715, 8080, 14267, *tracing_ports} - required:
+            self.assertNotIn(port, ports)
+            self.assertNotIn(port, container_ports.values())
 
         mounts = {mount["mountPath"] for mount in container["volumeMounts"]}
         if otec:
@@ -50,13 +50,36 @@ class ChartTest(unittest.TestCase):
             self.assertNotIn("Secret", [doc["kind"] for doc in documents])
             self.assertIn("/conf", mounts)
             self.assertIn("/etc/gateway/rules", mounts)
-            active = collector_config(documents)["service"]["extensions"]
+            config = collector_config(documents)
+            active = config["service"]["extensions"]
+            self.assertIn("health_check", active)
+            health = config["extensions"]["health_check"]
+            for name in ("livenessProbe", "readinessProbe"):
+                probe = container[name]["httpGet"]
+                port = container_ports[probe["port"]]
+                self.assertEqual(health["endpoint"], f"0.0.0.0:{port}", name)
+                self.assertEqual(health.get("path"), probe["path"], name)
             for name, port in (("profiler_tcp", 1715), ("profiler_dumps", 8080)):
                 self.assertEqual(name in active, port in profiler_ports, name)
         else:
             self.assertIn("/etc/nginx/conf.d", mounts)
             self.assertIn("/tmp", mounts)
         return documents, container
+
+    def test_profiler_only(self):
+        values = {"JAEGER_NS": "", "JAEGER_COLLECTOR_HOST": ""}
+        documents, _ = self.render(values, otec=True, tracing=False)
+        config = collector_config(documents)
+        pipelines = config["service"]["pipelines"] or {}
+        self.assertIn("traces/internal", pipelines)
+        pipeline = pipelines["traces/internal"]
+        (receiver,) = pipeline["receivers"]
+        receivers = config["receivers"] or {}
+        self.assertIn(receiver, receivers)
+        endpoint = receivers[receiver]["protocols"]["grpc"]["endpoint"]
+        self.assertRegex(endpoint, r"^127\.0\.0\.1:[1-9]\d*$")
+        self.assertEqual(pipeline["exporters"], ["nop"])
+        self.assertIn("nop", config["exporters"] or {})
 
     def test_independent_profiler_inputs(self):
         for key, host, port in (
