@@ -10,6 +10,20 @@ ARTIFACT_DESCRIPTOR_VERSION: ''
 #TAG: main
 # --- The name of the secret in Kubernetes that provides access to the private Docker registry
 imagePullSecrets: []
+
+# Set a full OTEC image reference to migrate a release with a pinned nginx image.
+gateway:
+  image: ""
+  tcp:
+    mode: passthrough
+  dumps:
+    mode: passthrough
+  traces:
+    otlp: passthrough
+    jaeger: passthrough
+    zipkin: passthrough
+  rules: []
+
 ### Deployment parameters
 
 # --- Number of diag-proxy replicas (pods per deployment)
