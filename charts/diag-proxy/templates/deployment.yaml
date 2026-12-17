@@ -1,3 +1,4 @@
+{{- $inputs := include "diag-proxy.settings" . | fromYaml -}}
 kind: Deployment
 apiVersion: apps/v1
 metadata:
@@ -21,11 +22,19 @@ spec:
   template:
     metadata:
       labels:
+        name: {{ .Values.SERVICE_NAME | quote }}
         app.kubernetes.io/name: {{ .Values.SERVICE_NAME }}
         app.kubernetes.io/version: {{ .Values.ARTIFACT_DESCRIPTOR_VERSION | quote }}
         app.kubernetes.io/component: backend
         app.kubernetes.io/part-of: esc
+      {{- if $inputs.otec }}
+      annotations:
+        checksum/config: {{ include "diag-proxy.gatewayConfig" (dict "v" .Values "s" $inputs) | sha256sum }}
+      {{- end }}
     spec:
+      {{- if $inputs.otec }}
+      terminationGracePeriodSeconds: 60
+      {{- end }}
       {{- if .Values.PRIORITY_CLASS_NAME }}
       priorityClassName: {{ .Values.PRIORITY_CLASS_NAME | quote }}
       {{- end }}
@@ -36,16 +45,25 @@ spec:
       securityContext: {{- toYaml .Values.securityContext | nindent 8 }}
       {{- end }}
       volumes:
+      {{- if $inputs.otec }}
+      - name: config
+        configMap:
+          name: {{ .Values.SERVICE_NAME }}-otel
+      {{- if or $inputs.tcp $inputs.dumps }}
+      - name: rules
+        configMap:
+          name: {{ .Values.SERVICE_NAME }}-rules
+      {{- end }}
+      {{- else }}
       - name: tmp
         emptyDir: {}
       - name: config
         emptyDir: {}
-      {{- if .Values.tlsConfig }}
-      {{- if .Values.tlsConfig.enabled }}
+      {{- end }}
+      {{- if (.Values.tlsConfig | default dict).enabled }}
       - name: tls-assets
         secret:
           secretName: tls-assets-nc-diag-agent
-      {{- end }}
       {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -53,32 +71,48 @@ spec:
       {{- end }}
       containers:
       - name: {{ .Values.SERVICE_NAME }}
-        image: {{ template "diag-proxy.image" . }}
+        image: {{ $inputs.image | quote }}
+        {{- if $inputs.otec }}
+        args:
+        - --config=/conf/otel.yaml
+        {{- end }}
         ports:
+        {{- if or (not $inputs.otec) $inputs.tcp }}
         - name: cdt-tcp
           containerPort: 1715
           protocol: TCP
+        {{- end }}
+        {{- if or (not $inputs.otec) $inputs.dumps }}
         - name: cdt-http
           containerPort: 8080
           protocol: TCP
+        {{- end }}
+        {{- if or (not $inputs.otec) $inputs.zipkinEnabled }}
         - name: zipkin
           containerPort: 9411
           protocol: TCP
+        {{- end }}
+        {{- if or (not $inputs.otec) $inputs.otlpEnabled }}
         - name: otel-grpc
           containerPort: 4317
           protocol: TCP
         - name: otel-http
           containerPort: 4318
           protocol: TCP
+        {{- end }}
+        {{- if or (not $inputs.otec) $inputs.jaegerEnabled }}
         - name: jaeger-grpc
           containerPort: 14250
           protocol: TCP
+        {{- if not $inputs.otec }}
         - name: jgrtrftagent
           containerPort: 14267
           protocol: TCP
+        {{- end }}
         - name: jaeger-thrift
           containerPort: 14268
           protocol: TCP
+        {{- end }}
         - name: probes
           containerPort: 8888
           protocol: TCP
@@ -96,15 +130,23 @@ spec:
             drop:
               - ALL
         volumeMounts:
+        {{- if $inputs.otec }}
+        - name: config
+          mountPath: /conf
+          readOnly: true
+        {{- if or $inputs.tcp $inputs.dumps }}
+        - name: rules
+          mountPath: /etc/gateway/rules
+          readOnly: true
+        {{- end }}
+        {{- else }}
         - name: tmp
           mountPath: /tmp
         - name: config
           mountPath: /etc/nginx/conf.d
-        {{- if .Values.tlsConfig }}
-        {{- if .Values.tlsConfig.enabled }}
+        {{- if (.Values.tlsConfig | default dict).enabled }}
         - name: tls-assets
           mountPath: /etc/nginx/certs
-        {{- end }}
         {{- end }}
         env:
         {{- if .Values.SKIP_HOSTNAME_RESOLVING }}
@@ -131,9 +173,9 @@ spec:
         - name: ESC_STATIC_PORT
           value: {{ .Values.ESC_STATIC_PORT | quote }}
         {{- end }}
-        {{- if .Values.tlsConfig.enabled }}
+        {{- if (.Values.tlsConfig | default dict).enabled }}
         - name: ESC_SSL_ENABLED
-          value: {{ .Values.tlsConfig.enabled | quote }}
+          value: {{ (.Values.tlsConfig | default dict).enabled | quote }}
         {{- end }}
         {{- if .Values.ZIPKIN_COLLECTOR_HOST }}
         - name: ZIPKIN_COLLECTOR_HOST
@@ -171,9 +213,10 @@ spec:
         - name: JAEGER_OTEL_HTTP_PORT
           value: {{ .Values.JAEGER_OTEL_HTTP_PORT | quote }}
         {{- end }}
+        {{- end }}
         livenessProbe:
           httpGet:
-            path: /probes/live
+            path: {{ ternary "/probes/ready" "/probes/live" $inputs.otec }}
             port: probes
             scheme: HTTP
           initialDelaySeconds: 5
