@@ -1,3 +1,4 @@
+{{- $inputs := include "diag-proxy.settings" . | fromYaml -}}
 kind: Service
 apiVersion: v1
 metadata:
@@ -9,30 +10,42 @@ metadata:
     app.kubernetes.io/part-of: esc
 spec:
   ports:
+  {{- if or (not $inputs.otec) $inputs.tcp }}
   - name: cdt-tcp
     port: 1715
     targetPort: 1715
+  {{- end }}
+  {{- if or (not $inputs.otec) $inputs.dumps }}
   - name: cdt-http
     port: 8080
     targetPort: 8080
+  {{- end }}
+  {{- if or (not $inputs.otec) $inputs.zipkinEnabled }}
   - name: zipkin
     port: 9411
     targetPort: 9411
+  {{- end }}
+  {{- if or (not $inputs.otec) $inputs.otlpEnabled }}
   - name: otel-grpc
     port: 4317
     targetPort: 4317
   - name: otel-http
     port: 4318
     targetPort: 4318
+  {{- end }}
+  {{- if or (not $inputs.otec) $inputs.jaegerEnabled }}
   - name: jaeger-grpc
     port: 14250
     targetPort: 14250
+  {{- if not $inputs.otec }}
   - name: jgrtrftagent
     port: 14267
     targetPort: 14267
+  {{- end }}
   - name: jaeger-thrift
     port: 14268
     targetPort: 14268
+  {{- end }}
   - name: agent-probes
     port: 8888
     targetPort: 8888
